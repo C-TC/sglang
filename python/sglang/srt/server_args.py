@@ -331,6 +331,11 @@ class ServerArgs:
     prefill_delayer_forward_passes_buckets: Optional[List[float]] = None
     prefill_delayer_wait_seconds_buckets: Optional[List[float]] = None
 
+    # StreamingLLM
+    enable_streamingllm: bool = False
+    streamingllm_window_size: int = 512
+    streamingllm_sink_size: int = 4
+
     # Runtime options
     device: Optional[str] = None
     tp_size: int = 1
@@ -766,8 +771,26 @@ class ServerArgs:
         # Handle debug utilities.
         self._handle_debug_utils()
 
+        # Handle streamingllm settings
+        self._handle_streamingllm_settings()
+
         # Handle any other necessary validations.
         self._handle_other_validations()
+
+    def _handle_streamingllm_settings(self):
+        if self.enable_streamingllm:
+            assert self.streamingllm_window_size > 0
+            assert self.streamingllm_sink_size >= 0
+            
+            if not self.disable_hybrid_swa_memory:
+                logger.warning(
+                    "StreamingLLM enabled: SWA pool design in SGLang may decrease cache hit rate."
+                )
+            
+            if self.speculative_algorithm is not None:
+                raise ValueError(
+                    "StreamingLLM is currently not supported with speculative decoding."
+                )
 
     def _handle_load_balance_method(self):
         if self.disaggregation_mode not in ("null", "prefill", "decode"):
@@ -2991,6 +3014,26 @@ class ServerArgs:
             nargs="+",
             default=None,
             help="Custom buckets for prefill delayer wait seconds histogram. 0 will be auto-added.",
+        )
+
+        # StreamingLLM
+        parser.add_argument(
+            "--enable-streamingllm",
+            action="store_true",
+            default=ServerArgs.enable_streamingllm,
+            help="Enable StreamingLLM.",
+        )
+        parser.add_argument(
+            "--streamingllm-window-size",
+            type=int,
+            default=ServerArgs.streamingllm_window_size,
+            help="The window size for StreamingLLM.",
+        )
+        parser.add_argument(
+            "--streamingllm-sink-size",
+            type=int,
+            default=ServerArgs.streamingllm_sink_size,
+            help="The sink size for StreamingLLM. Sink tokens are always retained.",
         )
 
         # Runtime options

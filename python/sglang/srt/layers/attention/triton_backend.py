@@ -9,6 +9,7 @@ import triton.language as tl
 
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.utils import create_flashinfer_kv_indices_triton
+from sglang.srt.layers.attention.streamingllm_utils import update_streamingllm_buffer_fast
 from sglang.srt.layers.dp_attention import get_attention_tp_size
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
@@ -139,6 +140,11 @@ class TritonAttnBackend(AttentionBackend):
             and model_runner.model_config.is_encoder_decoder
         ), "Sliding window and cross attention are not supported together"
 
+        # StreamingLLM
+        self.enable_streamingllm = model_runner.server_args.enable_streamingllm
+        self.streamingllm_window_size = model_runner.server_args.streamingllm_window_size
+        self.streamingllm_sink_size = model_runner.server_args.streamingllm_sink_size
+
         # Initialize buffers
         # TODO(Jianan Ji): Make sure it behaves as expected when kv_indptr_buf is provided and sliding window is enabled
         if kv_indptr_buf is None:
@@ -236,23 +242,37 @@ class TritonAttnBackend(AttentionBackend):
         window_num_kv_splits = None
         window_kv_offsets = None
         spec_info = forward_batch.spec_info
+        streaming_kv_lens = None
 
         if forward_batch.forward_mode.is_decode_or_idle():
             if spec_info is None:
-                kv_indptr[1 : bs + 1] = torch.cumsum(forward_batch.seq_lens, dim=0)
-                kv_indptr = kv_indptr[: bs + 1]
-                kv_indices = torch.empty(
-                    forward_batch.seq_lens_sum, dtype=torch.int64, device=self.device
-                )
-                create_flashinfer_kv_indices_triton[(bs,)](
-                    self.req_to_token,
-                    forward_batch.req_pool_indices,
-                    forward_batch.seq_lens,
-                    kv_indptr,
-                    None,
-                    kv_indices,
-                    self.req_to_token.stride(0),
-                )
+                if self.enable_streamingllm:
+                    kv_indptr, kv_indices, streaming_kv_lens = (
+                        update_streamingllm_buffer_fast(
+                            self.req_to_token,
+                            self.streamingllm_sink_size,
+                            self.streamingllm_window_size,
+                            forward_batch.seq_lens,
+                            forward_batch.req_pool_indices,
+                            bs,
+                            self.device,
+                        )
+                    )
+                else:
+                    kv_indptr[1 : bs + 1] = torch.cumsum(forward_batch.seq_lens, dim=0)
+                    kv_indptr = kv_indptr[: bs + 1]
+                    kv_indices = torch.empty(
+                        forward_batch.seq_lens_sum, dtype=torch.int64, device=self.device
+                    )
+                    create_flashinfer_kv_indices_triton[(bs,)](
+                        self.req_to_token,
+                        forward_batch.req_pool_indices,
+                        forward_batch.seq_lens,
+                        kv_indptr,
+                        None,
+                        kv_indices,
+                        self.req_to_token.stride(0),
+                    )
                 # Sliding window
                 if (
                     self.sliding_window_size is not None
@@ -275,6 +295,7 @@ class TritonAttnBackend(AttentionBackend):
                     )
                     self.get_num_kv_splits(window_num_kv_splits, window_kv_lens)
             else:
+                assert not self.enable_streamingllm, "StreamingLLM is not supported in speculative decoding"
                 kv_indptr, kv_indices = spec_info.kv_indptr, spec_info.kv_indices
                 bs = kv_indptr.shape[0] - 1
 
@@ -288,14 +309,21 @@ class TritonAttnBackend(AttentionBackend):
                 dtype=torch.float32,
                 device=self.device,
             )
+            
             num_kv_splits = torch.empty((bs,), dtype=torch.int32, device=self.device)
-            self.get_num_kv_splits(num_kv_splits, forward_batch.seq_lens)
+            if self.enable_streamingllm:
+                assert streaming_kv_lens is not None
+                self.get_num_kv_splits(num_kv_splits, streaming_kv_lens)
+            else:
+                self.get_num_kv_splits(num_kv_splits, forward_batch.seq_lens)
+
 
             qo_indptr = None
             custom_mask = None
             mask_indptr = None
             max_extend_len = None
         elif forward_batch.forward_mode.is_target_verify():
+            assert not self.enable_streamingllm, "StreamingLLM is not supported in target verify"
             bs = len(forward_batch.req_pool_indices)
             qo_indptr = torch.arange(
                 0,
@@ -351,6 +379,7 @@ class TritonAttnBackend(AttentionBackend):
             attn_lse = None
 
         elif forward_batch.forward_mode.is_draft_extend():
+            assert not self.enable_streamingllm, "StreamingLLM is not supported in draft extend"
             kv_indices, kv_indptr, qo_indptr, custom_mask = (
                 spec_info.generate_attn_arg_prefill(
                     forward_batch.req_pool_indices,
@@ -457,8 +486,13 @@ class TritonAttnBackend(AttentionBackend):
             self.cuda_graph_num_kv_splits = cuda_graph_num_kv_splits_buf
 
         if kv_indices_buf is None:
+            if self.enable_streamingllm:
+                max_context_len = min(self.max_context_len, self.streamingllm_window_size + self.streamingllm_sink_size)
+            else:
+                max_context_len = self.max_context_len
+
             self.cuda_graph_kv_indices = torch.zeros(
-                (max_num_tokens * self.max_context_len),
+                (max_num_tokens * max_context_len),
                 dtype=torch.int64,
                 device=self.device,
             )
@@ -514,21 +548,39 @@ class TritonAttnBackend(AttentionBackend):
         if forward_mode.is_decode_or_idle():
             if spec_info is None:
                 kv_indptr = self.kv_indptr
-                kv_indptr[1 : bs + 1] = torch.cumsum(seq_lens, dim=0)
-                kv_indptr = kv_indptr[: bs + 1]
                 kv_indices = self.cuda_graph_kv_indices
-                create_flashinfer_kv_indices_triton[(bs,)](
-                    self.req_to_token,
-                    req_pool_indices,
-                    seq_lens,
-                    kv_indptr,
-                    None,
-                    kv_indices,
-                    self.req_to_token.stride(0),
-                )
+                
+                if self.enable_streamingllm:
+                    streaming_kv_indptr_tmp, streaming_kv_indices_tmp, _ = update_streamingllm_buffer_fast(
+                        self.req_to_token,
+                        self.streamingllm_sink_size,
+                        self.streamingllm_window_size,
+                        seq_lens,
+                        req_pool_indices,
+                        bs,
+                        self.device,
+                    )
+                    kv_indptr[: bs + 1] = streaming_kv_indptr_tmp
+                    total = streaming_kv_indptr_tmp[-1].item()
+                    if total > 0:
+                        kv_indices[:total] = streaming_kv_indices_tmp
+                else:
+                    kv_indptr[1 : bs + 1] = torch.cumsum(seq_lens, dim=0)
+                    kv_indptr = kv_indptr[: bs + 1]
+                    create_flashinfer_kv_indices_triton[(bs,)](
+                        self.req_to_token,
+                        req_pool_indices,
+                        seq_lens,
+                        kv_indptr,
+                        None,
+                        kv_indices,
+                        self.req_to_token.stride(0),
+                    )
+                
                 if (
                     self.sliding_window_size is not None
                     and self.sliding_window_size > 0
+                    and not self.enable_streamingllm
                 ):
                     window_kv_indices = self.cuda_graph_window_kv_indices
                     window_num_kv_splits = self.cuda_graph_window_num_kv_splits
@@ -555,6 +607,7 @@ class TritonAttnBackend(AttentionBackend):
             custom_mask = None
             mask_indptr = None
         elif forward_mode.is_target_verify():
+            assert not self.enable_streamingllm
             qo_indptr = self.qo_indptr[: bs + 1]
             qo_indptr[: bs + 1] = torch.arange(
                 0,
@@ -603,6 +656,7 @@ class TritonAttnBackend(AttentionBackend):
             attn_logits = None
             attn_lse = None
         elif forward_mode.is_draft_extend(include_v2=True):
+            assert not self.enable_streamingllm
             num_tokens_per_bs = self.speculative_num_steps + 1
             qo_indptr = self.qo_indptr[: bs + 1]
             qo_indptr[: bs + 1] = torch.arange(
@@ -669,21 +723,40 @@ class TritonAttnBackend(AttentionBackend):
             kv_indices = self.cuda_graph_kv_indices
             num_kv_splits = self.cuda_graph_num_kv_splits
             if spec_info is None:
-                kv_indptr[1 : bs + 1] = torch.cumsum(seq_lens[:bs], dim=0)
-                kv_indptr = kv_indptr[: bs + 1]
-                create_flashinfer_kv_indices_triton[(bs,)](
-                    self.req_to_token,
-                    req_pool_indices[:bs],
-                    seq_lens[:bs],
-                    kv_indptr,
-                    None,
-                    kv_indices,
-                    self.req_to_token.stride(0),
-                )
+                if self.enable_streamingllm:
+                    kv_indptr_tmp, kv_indices_tmp, kv_lens_tmp = update_streamingllm_buffer_fast(
+                        self.req_to_token,
+                        self.streamingllm_sink_size,
+                        self.streamingllm_window_size,
+                        seq_lens[:bs],
+                        req_pool_indices[:bs],
+                        bs,
+                        self.device,
+                    )
+                    kv_indptr[: bs + 1] = kv_indptr_tmp
+                    total = kv_indptr_tmp[-1].item()
+                    if total > 0:
+                        kv_indices[: total] = kv_indices_tmp
+                    kv_lens = kv_lens_tmp[:bs]
+                else:
+                    kv_indptr[1 : bs + 1] = torch.cumsum(seq_lens[:bs], dim=0)
+                    kv_indptr = kv_indptr[: bs + 1]
+                    create_flashinfer_kv_indices_triton[(bs,)](
+                        self.req_to_token,
+                        req_pool_indices[:bs],
+                        seq_lens[:bs],
+                        kv_indptr,
+                        None,
+                        kv_indices,
+                        self.req_to_token.stride(0),
+                    )
+                    kv_lens = seq_lens[:bs]
+
                 num_token = bs
                 if (
                     self.sliding_window_size is not None
                     and self.sliding_window_size > 0
+                    and not self.enable_streamingllm # Avoid redundant SWA processing
                 ):
                     window_num_kv_splits = self.cuda_graph_window_num_kv_splits
                     window_kv_indices = self.cuda_graph_window_kv_indices
@@ -703,9 +776,10 @@ class TritonAttnBackend(AttentionBackend):
 
             else:
                 assert False, "Multi-step cuda graph init is not done here."
-            self.get_num_kv_splits(num_kv_splits[:num_token], seq_lens[:bs])
-
+            self.get_num_kv_splits(num_kv_splits[:num_token], kv_lens)
+            
         elif forward_mode.is_target_verify():
+            assert not self.enable_streamingllm
             # Update qo_indptr, kv_indptr, kv_indices, custom_mask, mask_indptr
             bs = len(req_pool_indices)
             qo_indptr = self.qo_indptr[: bs + 1]
@@ -750,6 +824,7 @@ class TritonAttnBackend(AttentionBackend):
             mask_indptr = self.mask_indptr[: bs + 1]
             mask_indptr[1 : bs + 1] = torch.cumsum(seq_mask_len, dim=0)
         elif forward_mode.is_draft_extend(include_v2=True):
+            assert not self.enable_streamingllm
             seq_lens = seq_lens[:bs]
             accept_lens = spec_info.accept_length[:bs]
             qo_indptr = self.qo_indptr[: bs + 1]
