@@ -542,6 +542,21 @@ class ServerArgs:
     ds_heavy_channel_type: str = "qk"
     ds_sparse_decode_threshold: int = 4096
 
+    # Quest (Query-Aware Sparsity)
+    enable_quest: bool = False
+    quest_topk: int = 16  # Maximum number of pages to keep (excluding last page)
+    quest_skip_layers: int = 0
+    quest_estimate_splits: int = 8
+    # When True, use split estimate kernels (current default).
+    # When False, use the legacy page-parallel estimate kernel (MHA-only).
+    quest_estimate_split: bool = True
+    # Quest GQA mode: when True, use the original per-Q-head selection ("weak" GQA).
+    # When False (default), strong GQA groups Q heads that share a KV head and lets
+    # each group jointly select pages/tokens.
+    quest_use_weak_gqa: bool = False
+    quest_estimate_kernel: Literal["triton", "torch"] = "triton"
+    quest_topk_kernel: Literal["max", "sort"] = "sort"
+
     # Offloading
     cpu_offload_gb: int = 0
     offload_group_size: int = -1
@@ -2606,6 +2621,25 @@ class ServerArgs:
                     self.preferred_sampling_params
                 )
 
+        # Validate Quest attention settings
+        if self.enable_quest:
+            self._handle_quest_validations()
+
+    def _handle_quest_validations(self):
+        """Validate Quest-specific server arguments."""
+        if self.quest_topk < 1:
+            raise ValueError(
+                f"--quest-topk must be >= 1, got {self.quest_topk}"
+            )
+        if self.quest_skip_layers < 0:
+            raise ValueError(
+                f"--quest-skip-layers must be >= 0, got {self.quest_skip_layers}"
+            )
+        if self.quest_estimate_splits < 1:
+            raise ValueError(
+                f"--quest-estimate-splits must be >= 1, got {self.quest_estimate_splits}"
+            )
+
     def _handle_debug_utils(self):
         if is_in_ci() and self.soft_watchdog_timeout is None:
             logger.info("Set soft_watchdog_timeout since in CI")
@@ -4138,6 +4172,58 @@ class ServerArgs:
             type=int,
             default=ServerArgs.ds_sparse_decode_threshold,
             help="The minimum decode sequence length required before the double-sparsity backend switches from the dense fallback to the sparse decode kernel.",
+        )
+
+        # Quest (Query-Aware Sparsity)
+        parser.add_argument(
+            "--enable-quest",
+            action="store_true",
+            default=ServerArgs.enable_quest,
+            help="Enable Quest (Query-Aware Sparsity) attention backend.",
+        )
+        parser.add_argument(
+            "--quest-topk",
+            type=int,
+            default=ServerArgs.quest_topk,
+            help="Number of KV pages to retrieve via Quest sparsity (excluding the last page which is always included).",
+        )
+        parser.add_argument(
+            "--quest-skip-layers",
+            type=int,
+            default=ServerArgs.quest_skip_layers,
+            help="Number of initial layers to skip Quest sparsity (use full attention instead).",
+        )
+        parser.add_argument(
+            "--quest-estimate-splits",
+            type=int,
+            default=ServerArgs.quest_estimate_splits,
+            help="Number of splits for the Quest estimate kernel.",
+        )
+        parser.add_argument(
+            "--quest-estimate-split",
+            action=argparse.BooleanOptionalAction,
+            default=ServerArgs.quest_estimate_split,
+            help="When True, use split estimate kernels. When False, use legacy page-parallel kernel (MHA-only).",
+        )
+        parser.add_argument(
+            "--quest-use-weak-gqa",
+            action="store_true",
+            default=ServerArgs.quest_use_weak_gqa,
+            help="Use per-Q-head selection (weak GQA). Default is strong GQA which groups heads sharing a KV head.",
+        )
+        parser.add_argument(
+            "--quest-estimate-kernel",
+            type=str,
+            choices=["triton", "torch"],
+            default=ServerArgs.quest_estimate_kernel,
+            help="Implementation choice for Quest importance score estimation.",
+        )
+        parser.add_argument(
+            "--quest-topk-kernel",
+            type=str,
+            choices=["max", "sort"],
+            default=ServerArgs.quest_topk_kernel,
+            help="TopK kernel implementation choice for Quest page selection.",
         )
 
         # Offloading

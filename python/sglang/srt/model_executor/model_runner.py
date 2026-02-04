@@ -1662,6 +1662,12 @@ class ModelRunner(ModelRunnerKVCacheMixin):
     def _get_attention_backend_from_str(
         self, backend_str: str, init_new_workspace: bool = False
     ):
+        if self.server_args.enable_quest:
+            from sglang.srt.layers.attention.quest_backend import (
+                QuestAttnBackend,
+            )
+            return QuestAttnBackend(self)
+
         if backend_str not in ATTENTION_BACKENDS:
             raise ValueError(f"Invalid attention backend: {backend_str}")
         self.init_new_workspace = init_new_workspace
