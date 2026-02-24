@@ -557,6 +557,12 @@ class ServerArgs:
     quest_estimate_kernel: Literal["triton", "torch"] = "triton"
     quest_topk_kernel: Literal["max", "sort"] = "sort"
 
+    # SnapKV
+    enable_snapkv: bool = False
+    snapkv_impl: Literal["triton", "torch"] = "triton"
+    snapkv_max_capacity: int = 512
+    snapkv_window_size: int = 32 # window of query tokens to sparsify KV
+
     # Offloading
     cpu_offload_gb: int = 0
     offload_group_size: int = -1
@@ -789,6 +795,9 @@ class ServerArgs:
         # Handle streamingllm settings
         self._handle_streamingllm_settings()
 
+        # Handle snapkv settings
+        self._handle_snapkv_settings()
+
         # Handle any other necessary validations.
         self._handle_other_validations()
 
@@ -806,6 +815,13 @@ class ServerArgs:
                 raise ValueError(
                     "StreamingLLM is currently not supported with speculative decoding."
                 )
+    
+    def _handle_snapkv_settings(self):
+        if self.enable_snapkv:
+            assert self.snapkv_window_size > 0
+            assert self.snapkv_max_capacity > 0
+            assert self.snapkv_impl in ("triton", "torch")
+            assert not self.enable_streamingllm, "StreamingLLM is not supported with snapkv backend"
 
     def _handle_load_balance_method(self):
         if self.disaggregation_mode not in ("null", "prefill", "decode"):

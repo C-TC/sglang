@@ -1667,6 +1667,11 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 QuestAttnBackend,
             )
             return QuestAttnBackend(self)
+        elif self.server_args.enable_snapkv:
+            from sglang.srt.layers.attention.snapkv_backend import (
+                SnapKVBackend,
+            )
+            return SnapKVBackend(self)
 
         if backend_str not in ATTENTION_BACKENDS:
             raise ValueError(f"Invalid attention backend: {backend_str}")
